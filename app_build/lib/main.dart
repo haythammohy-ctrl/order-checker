@@ -1,0 +1,689 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/material.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'api.dart';
+import 'card_page.dart';
+import 'config.dart';
+import 'strings.dart';
+import 'theme.dart';
+import 'data_page.dart';
+import 'kpi_page.dart';
+import 'users_page.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Lang.i.load();
+  await AppAppearance.i.load();
+  await Supabase.initialize(
+    url: supabaseUrl,
+    publishableKey: supabasePublishableKey,
+  );
+  runApp(const App());
+}
+
+class App extends StatelessWidget {
+  const App({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: AppAppearance.i,
+      builder: (context, _) => ListenableBuilder(
+        listenable: Lang.i,
+        builder: (context, _) => MaterialApp(
+          title: tr('app_title'),
+          debugShowCheckedModeBanner: false,
+          theme: buildTheme(),
+          darkTheme: buildTheme(dark: true),
+          themeMode: AppAppearance.i.themeMode,
+          builder: (c, w) =>
+              Directionality(textDirection: Lang.i.dir, child: w!),
+          home: const Splash(),
+        ),
+      ),
+    );
+  }
+}
+
+class Splash extends StatelessWidget {
+  const Splash({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool>(
+      future: Api.i.tryAutoLogin(),
+      builder: (c, s) {
+        if (!s.hasData) {
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
+        }
+        return s.data! ? const OrdersPage() : const LoginPage();
+      },
+    );
+  }
+}
+
+// ---------------- تسجيل الدخول ----------------
+class LoginPage extends StatefulWidget {
+  const LoginPage({super.key});
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  final _pin = TextEditingController();
+  String? _errKey;
+  bool _busy = false;
+
+  Future<void> _go() async {
+    setState(() {
+      _busy = true;
+      _errKey = null;
+    });
+    try {
+      final ok = await Api.i.login(_pin.text.trim());
+      if (!mounted) return;
+      if (ok) {
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const OrdersPage()),
+        );
+        return;
+      }
+      setState(() => _errKey = 'err_pin');
+    } catch (e) {
+      if (kDebugMode) debugPrint('Login RPC failed: $e');
+      setState(
+        () => _errKey = e.toString().contains('too_many_attempts')
+            ? 'err_rate_limit'
+            : 'err_conn',
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Lang.i,
+      builder: (context, _) => Scaffold(
+        body: SafeArea(
+          child: Stack(
+            children: [
+              Align(
+                alignment: AlignmentDirectional.topEnd,
+                child: const LangButton(light: false),
+              ),
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 360),
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        FittedBox(
+                          child: BrandMark(
+                            text: tr('brand_a'),
+                            accent: tr('brand_b'),
+                            onLight: true,
+                          ),
+                        ),
+                        const SizedBox(height: 28),
+                        TextField(
+                          controller: _pin,
+                          obscureText: true,
+                          keyboardType: TextInputType.number,
+                          textAlign: TextAlign.center,
+                          decoration: InputDecoration(
+                            labelText: tr('pin_label'),
+                            errorText: _errKey == null ? null : tr(_errKey!),
+                          ),
+                          onSubmitted: (_) => _go(),
+                        ),
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: FilledButton(
+                            onPressed: _busy ? null : _go,
+                            child: Text(tr('login_btn')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- قائمة الطلبات (الشاشة الرئيسية) ----------------
+class OrdersPage extends StatefulWidget {
+  const OrdersPage({super.key});
+  @override
+  State<OrdersPage> createState() => _OrdersPageState();
+}
+
+class _OrdersPageState extends State<OrdersPage> {
+  List<OrderSummary> _orders = [];
+  bool _loading = true;
+  bool _error = false;
+  String _status = 'open'; // open | all
+  final _search = TextEditingController();
+  Timer? _debounce;
+  Timer? _auto;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    // تحديث تلقائي عشان يشوف التقدم وحالة القفل
+    _auto = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _load(silent: true),
+    );
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _auto?.cancel();
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _error = false;
+      });
+    }
+    try {
+      final os = await Api.i.orders(
+        status: _status,
+        search: _search.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _orders = os;
+        _error = false;
+      });
+    } catch (_) {
+      if (mounted && !silent) setState(() => _error = true);
+    } finally {
+      if (mounted && !silent) setState(() => _loading = false);
+    }
+  }
+
+  void _toast(String m) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+
+  Future<void> _open(OrderSummary o) async {
+    if (o.approvedAt != null) {
+      _toast(tr('approved_by', {'name': o.approvedByName ?? ''}));
+      return;
+    }
+    if (o.lockedByOther) {
+      _toast(tr('order_locked', {'name': o.lockedByName}));
+      return;
+    }
+    try {
+      final r = await Api.i.openOrder(o.workId);
+      if (!mounted) return;
+      if (r['status'] == 'locked') {
+        _toast(tr('order_locked', {'name': r['locked_by'] ?? ''}));
+        _load(silent: true);
+        return;
+      }
+      if (r['status'] == 'approved') {
+        _toast(tr('approved_already'));
+        _load(silent: true);
+        return;
+      }
+      if (r['status'] != 'ok') {
+        _toast(tr('open_err'));
+        return;
+      }
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) =>
+              CardPage(order: o, palletNo: r['pallet_no'] as String),
+        ),
+      );
+      if (mounted) _load(silent: true);
+    } catch (_) {
+      if (mounted) _toast(tr('open_err'));
+    }
+  }
+
+  Future<void> _unlock(OrderSummary o) async {
+    if (!Api.i.isAdmin || !o.lockedByOther) return;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: Lang.i.dir,
+        child: AlertDialog(
+          title: Text(tr('unlock')),
+          content: Text(tr('in_review_by', {'name': o.lockedByName})),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(tr('cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(tr('unlock')),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (yes != true) return;
+    try {
+      await Api.i.forceUnlock(o.workId);
+      _toast(tr('unlocked'));
+      _load(silent: true);
+    } catch (_) {
+      _toast(tr('err_generic'));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Lang.i,
+      builder: (context, _) => Scaffold(
+        appBar: AppBar(
+          toolbarHeight: 64,
+          title: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: AlignmentDirectional.centerStart,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
+                Text(
+                  tr('welcome', {'name': Api.i.name ?? ''}),
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cream.withValues(alpha: 0.8),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            const LangButton(),
+            IconButton(
+              tooltip: tr('refresh'),
+              onPressed: _load,
+              icon: const Icon(Icons.refresh),
+            ),
+            IconButton(
+              tooltip: tr('logout'),
+              onPressed: () async {
+                await Api.i.logout();
+                if (!context.mounted) return;
+                Navigator.of(context).pushReplacement(
+                  MaterialPageRoute(builder: (_) => const LoginPage()),
+                );
+              },
+              icon: const Icon(Icons.logout),
+            ),
+          ],
+        ),
+        drawer: Drawer(
+          child: SafeArea(
+            child: Column(
+              children: [
+                DrawerHeader(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
+                        const SizedBox(height: 8),
+                        Text(tr('welcome', {'name': Api.i.name ?? ''})),
+                      ],
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  secondary: Icon(
+                    AppAppearance.i.darkMode
+                        ? Icons.dark_mode_outlined
+                        : Icons.light_mode_outlined,
+                  ),
+                  title: Text(tr('dark_mode')),
+                  subtitle: Text(tr('dark_mode_hint')),
+                  value: AppAppearance.i.darkMode,
+                  onChanged: AppAppearance.i.toggleDarkMode,
+                ),
+                ListTile(
+                  leading: const Icon(Icons.language),
+                  title: Text(tr('language')),
+                  trailing: Text(tr('lang_toggle')),
+                  onTap: () {
+                    Navigator.pop(context);
+                    Lang.i.toggle();
+                  },
+                ),
+                if (Api.i.isAdmin) const Divider(),
+                if (Api.i.isAdmin)
+                  ListTile(
+                    leading: const Icon(Icons.storage),
+                    title: Text(tr('data')),
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const DataPage()),
+                      );
+                    },
+                  ),
+                if (Api.i.isAdmin)
+                  ListTile(
+                    leading: const Icon(Icons.manage_accounts),
+                    title: Text(tr('users')),
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const UsersPage()),
+                      );
+                    },
+                  ),
+                if (Api.i.isAdmin)
+                  ListTile(
+                    leading: const Icon(Icons.query_stats),
+                    title: Text(tr('reviewer_kpi')),
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const KpiPage()),
+                      );
+                    },
+                  ),
+                const Spacer(),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.logout),
+                  title: Text(tr('logout')),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    await Api.i.logout();
+                    if (!context.mounted) return;
+                    Navigator.of(context).pushReplacement(
+                      MaterialPageRoute(builder: (_) => const LoginPage()),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+        body: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _search,
+                    decoration: InputDecoration(
+                      prefixIcon: const Icon(Icons.search),
+                      hintText: tr('orders_search'),
+                      isDense: true,
+                    ),
+                    onChanged: (_) {
+                      _debounce?.cancel();
+                      _debounce = Timer(
+                        const Duration(milliseconds: 350),
+                        _load,
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Wrap(
+                      spacing: 6,
+                      children: [
+                        for (final f in const [
+                          ['open', 'f_open'],
+                          ['all', 'f_all_orders'],
+                        ])
+                          ChoiceChip(
+                            label: Text(tr(f[1])),
+                            selected: _status == f[0],
+                            onSelected: (_) {
+                              setState(() => _status = f[0]);
+                              _load();
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _error
+                  ? Center(child: Text(tr('orders_err')))
+                  : _orders.isEmpty
+                  ? Center(child: Text(tr('no_orders')))
+                  : RefreshIndicator(
+                      onRefresh: _load,
+                      child: ListView.builder(
+                        padding: const EdgeInsets.only(top: 6, bottom: 24),
+                        itemCount: _orders.length,
+                        itemBuilder: (c, i) => _OrderCard(
+                          order: _orders[i],
+                          onTap: () => _open(_orders[i]),
+                          onLongPress: () => _unlock(_orders[i]),
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OrderCard extends StatelessWidget {
+  final OrderSummary order;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  const _OrderCard({
+    required this.order,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  Widget _pill(BuildContext context, String t, {Color? bg, Color? fg}) =>
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        decoration: BoxDecoration(
+          color: bg ?? orange.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(
+          t,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: fg ?? Theme.of(context).colorScheme.onSurface,
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final o = order;
+    final locked = o.lockedByOther;
+    final theme = Theme.of(context);
+    final progressColor = o.missing > 0
+        ? badRed
+        : o.damage > 0
+        ? warnYellow
+        : okGreen;
+    return Opacity(
+      opacity: locked ? 0.6 : 1,
+      child: Card(
+        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          onLongPress: onLongPress,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: ltrText(
+                        o.orderNo,
+                        style: TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w800,
+                        ),
+                        align: TextAlign.start,
+                      ),
+                    ),
+                    ltrText(
+                      '${(o.progress * 100).round()}%',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    Icon(
+                      Icons.storefront,
+                      size: 16,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        o.storeName ?? tr('branch_unknown'),
+                        style: TextStyle(
+                          color: o.storeName == null
+                              ? theme.colorScheme.onSurfaceVariant
+                              : theme.colorScheme.onSurface,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(3),
+                  child: LinearProgressIndicator(
+                    value: o.progress,
+                    color: progressColor,
+                    minHeight: 6,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _pill(context, tr('lines_total', {'n': o.total})),
+                    _pill(
+                      context,
+                      tr('reviewed_n', {'n': o.reviewed}),
+                      bg: okGreenPale,
+                      fg: okGreen,
+                    ),
+                    _pill(context, tr('left_n', {'n': o.pending})),
+                    if (o.shortage > 0)
+                      _pill(
+                        context,
+                        tr('short_badge', {'n': o.shortage}),
+                        bg: o.missing > 0 ? badRedPale : warnYellowPale,
+                        fg: o.missing > 0 ? badRed : maroon,
+                      ),
+                    if (o.approvedAt != null)
+                      _pill(
+                        context,
+                        tr('approved_by', {'name': o.approvedByName ?? ''}),
+                        bg: okGreenPale,
+                        fg: okGreen,
+                      ),
+                    if (o.lockedByName != null)
+                      _pill(
+                        context,
+                        o.lockedByMe
+                            ? tr('yours')
+                            : tr('in_review_by', {'name': o.lockedByName}),
+                        bg: o.lockedByMe
+                            ? orange.withValues(alpha: 0.18)
+                            : maroon,
+                        fg: o.lockedByMe
+                            ? theme.colorScheme.onSurface
+                            : darkText,
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- مسح الباركود بالكاميرا ----------------
+class ScannerPage extends StatefulWidget {
+  const ScannerPage({super.key});
+  @override
+  State<ScannerPage> createState() => _ScannerPageState();
+}
+
+class _ScannerPageState extends State<ScannerPage> {
+  bool _done = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(tr('camera_title'))),
+      body: MobileScanner(
+        onDetect: (capture) {
+          if (_done || capture.barcodes.isEmpty) return;
+          final v = capture.barcodes.first.rawValue;
+          if (v == null) return;
+          _done = true;
+          Navigator.of(context).pop(v);
+        },
+      ),
+    );
+  }
+}

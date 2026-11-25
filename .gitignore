@@ -1,0 +1,21 @@
+﻿# Flutter build and intermediate artifacts
+app_build/.dart_tool/
+app_build/.flutter-plugins
+app_build/.flutter-plugins-dependencies
+app_build/.packages
+app_build/build/app/
+app_build/build/flutter_assets/
+app_build/build/canvaskit/
+app_build/build/linux/
+app_build/build/macos/
+app_build/build/windows/
+app_build/build/web/.last_build_id
+
+# Python cache
+**/__pycache__/
+*.pyc
+
+# Local logs and OS files
+*.log
+.DS_Store
+Thumbs.db
