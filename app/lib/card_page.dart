@@ -2087,6 +2087,7 @@ class _CardPageState extends State<CardPage> {
                     height: 120,
                     child: Image.network(
                       l.imageUrl,
+                      webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
                       width: double.infinity,
                       cacheHeight: 480,
                       fit: BoxFit.contain,
