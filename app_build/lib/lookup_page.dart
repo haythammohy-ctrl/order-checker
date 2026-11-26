@@ -4,7 +4,9 @@ import 'api.dart';
 import 'strings.dart';
 import 'theme.dart';
 
-/// LOOK UP: قائمة أصناف الأوردر للبحث والانتقال لكارت صنف معيّن. بتفضل من غير الكميات المتوقعة.
+/// LOOK UP: قائمة أصناف الأوردر للبحث والانتقال لكارت صنف معيّن.
+/// Blind Count: لا تكشف أي مؤشرات عن النواقص أو الاكتمال للمراجع.
+/// يظهر فقط هل تم عد الصنف (counted > 0) أم لا، بلون محايد.
 class LookupPage extends StatefulWidget {
   final List<Line> lines;
   final Future<List<Line>> Function()? onRefresh;
@@ -20,8 +22,7 @@ class _LookupPageState extends State<LookupPage> {
   String _query = '';
 
   List<Line> get _shown => _lines.where((l) {
-    if (_filter == 'pending' && l.reviewed) return false;
-    if (_filter == 'short' && !l.hasShortage) return false;
+    if (_filter == 'pending' && l.counted > 0) return false;
     if (_query.isNotEmpty) {
       final q = _query.toLowerCase();
       final nq = Line.normBarcode(_query);
@@ -80,7 +81,6 @@ class _LookupPageState extends State<LookupPage> {
                           for (final f in const [
                             ['all', 'lk_all'],
                             ['pending', 'lk_pending'],
-                            ['short', 'lk_short'],
                           ])
                             ChoiceChip(
                               label: Text(tr(f[1])),
@@ -99,12 +99,9 @@ class _LookupPageState extends State<LookupPage> {
                   itemCount: shown.length,
                   itemBuilder: (c, i) {
                     final l = shown[i];
-                    final st = l.hasShortage
-                        ? 'st_short'
-                        : (l.reviewed ? 'st_reviewed' : 'st_pending');
-                    final color = l.hasShortage
-                        ? warnYellow
-                        : (l.reviewed ? okGreen : grayText);
+                    final hasCount = l.counted > 0;
+                    final st = hasCount ? 'st_counted' : 'st_pending';
+                    final color = hasCount ? grayText : grayText; // لون محايد واحد
                     return Card(
                       margin: const EdgeInsets.symmetric(
                         horizontal: 12,

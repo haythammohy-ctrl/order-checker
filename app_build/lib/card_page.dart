@@ -74,6 +74,10 @@ class _CardPageState extends State<CardPage> {
   String? _msg;
   _Level _lvl = _Level.ok;
 
+  // Offline queue sync
+  int _offlineQueueCount = 0;
+  Timer? _syncTimer;
+
   final _scan = TextEditingController();
   final _qty = TextEditingController();
   final _scanFocus = FocusNode();
@@ -90,6 +94,8 @@ class _CardPageState extends State<CardPage> {
   void initState() {
     super.initState();
     _load();
+    _checkOfflineQueue();
+    _startPeriodicSync();
     // الـ Focus لازم يفضل في حقل (المسح أو الكمية) فقط لما الشاشة الحالية تكون هي الظاهرة
     _focusTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted || _loading || _busy) return;
@@ -109,12 +115,34 @@ class _CardPageState extends State<CardPage> {
   void dispose() {
     _focusTimer?.cancel();
     _beat?.cancel();
+    _syncTimer?.cancel();
     Api.i.releaseOrder(_work).catchError((_) {}); // نفك القفل
     _scan.dispose();
     _qty.dispose();
     _scanFocus.dispose();
     _quantityPickerController.dispose();
     super.dispose();
+  }
+
+  Future<void> _checkOfflineQueue() async {
+    final count = await Api.i.getOfflineQueueCount();
+    if (mounted) setState(() => _offlineQueueCount = count);
+  }
+
+  void _startPeriodicSync() {
+    _syncTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
+      if (!mounted || _busy) return;
+      await _syncOfflineQueue();
+    });
+  }
+
+  Future<void> _syncOfflineQueue() async {
+    final synced = await Api.i.syncOfflineQueue();
+    if (synced > 0 && mounted) {
+      await _checkOfflineQueue();
+      _flash(tr('synced', {'n': synced}), _Level.ok);
+      await _load(); // refresh lines to reflect synced counts
+    }
   }
 
   void _refocus() => _scanFocus.requestFocus();
@@ -364,6 +392,12 @@ class _CardPageState extends State<CardPage> {
           if (evidenceError && mounted) {
             _flash(tr('damage_photo_save_failed'), _Level.bad);
           }
+        case 'offline_queued':
+          _pendingTxId = null;
+          _recountAsked.remove(l.item);
+          await _checkOfflineQueue();
+          await _afterOk(l, q, nf, dmg, r);
+          _flash(tr('offline_queued'), _Level.warn);
         case 'recount':
           _pendingTxId = null;
           _recountAsked.add(l.item);
@@ -1732,6 +1766,7 @@ class _CardPageState extends State<CardPage> {
                   if (v == 'approve') _approveOrder();
                   if (v == 'invoice') _invoice();
                   if (v == 'damage_photos') _showDamagePhotos();
+                  if (v == 'sync') _syncOfflineQueue();
                 },
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'report', child: Text(tr('report'))),
@@ -1750,6 +1785,11 @@ class _CardPageState extends State<CardPage> {
                       child: Text(tr('camera_scan')),
                     ),
                   PopupMenuItem(value: 'refresh', child: Text(tr('refresh'))),
+                  if (_offlineQueueCount > 0)
+                    PopupMenuItem(
+                      value: 'sync',
+                      child: Text(tr('sync_now', {'n': _offlineQueueCount})),
+                    ),
                   if (Api.i.isAdmin && _lines.isNotEmpty && _pending.isEmpty)
                     PopupMenuItem(
                       value: 'approve',

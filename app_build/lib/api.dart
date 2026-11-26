@@ -338,8 +338,8 @@ class Api {
     return Line.groupByItem(ls);
   }
 
-  /// تأكيد إجمالي كمية الصنف عبر كل سطور الـ WMS المطابقة له. لو الكمية لا تطابق المتاح،
-  /// في المحاولة الأولى يرجّع السيرفر recount (عدّ أعمى)، وفي المحاولة الثانية يرجّع shortage أو over.
+  /// تأكيد إجمالي كمية الصنف عبر كل سطور الـ WMS المطابقة له.
+  /// في حالة فشل الاتصال، يتم حفظ العملية في طابور محلي (Offline Queue).
   Future<ConfirmResult> confirm(
     String work,
     String item,
@@ -349,21 +349,61 @@ class Api {
     String? txId,
     bool recount = false,
   }) async {
-    final r = await _db.rpc(
-      'app_confirm_item_count',
-      params: {
-        'p_token': token,
-        'p_work_id': work,
-        'p_item': item,
-        'p_qty': qty,
-        'p_nf': nf,
-        'p_damage': damage,
-        'p_client_ts': DateTime.now().toUtc().toIso8601String(),
-        'p_tx_id': txId,
-        'p_recount': recount,
-      },
-    );
-    return ConfirmResult.fromJson(Map<String, dynamic>.from(r as Map));
+    final params = {
+      'p_token': token,
+      'p_work_id': work,
+      'p_item': item,
+      'p_qty': qty,
+      'p_nf': nf,
+      'p_damage': damage,
+      'p_client_ts': DateTime.now().toUtc().toIso8601String(),
+      'p_tx_id': txId,
+      'p_recount': recount,
+    };
+
+    try {
+      final r = await _db.rpc('app_confirm_item_count', params: params);
+      return ConfirmResult.fromJson(Map<String, dynamic>.from(r as Map));
+    } catch (e) {
+      if (e is PostgrestException && (e.code == null || e.code == '504' || e.code == '08006')) {
+        await _addToOfflineQueue(params);
+        return ConfirmResult('offline_queued');
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _addToOfflineQueue(Map<String, dynamic> params) async {
+    final prefs = await _p;
+    final queue = prefs.getStringList('offline_queue') ?? [];
+    queue.add(jsonEncode(params));
+    await prefs.setStringList('offline_queue', queue);
+  }
+
+  Future<int> syncOfflineQueue() async {
+    final prefs = await _p;
+    final queue = prefs.getStringList('offline_queue') ?? [];
+    if (queue.isEmpty) return 0;
+
+    int synced = 0;
+    final remaining = <String>[];
+
+    for (final item in queue) {
+      try {
+        await _db.rpc('app_confirm_item_count', params: jsonDecode(item));
+        synced++;
+      } catch (e) {
+        remaining.add(item);
+      }
+    }
+
+    await prefs.setStringList('offline_queue', remaining);
+    return synced;
+  }
+
+  Future<int> getOfflineQueueCount() async {
+    final prefs = await _p;
+    return (prefs.getStringList('offline_queue') ?? []).length;
   }
 
   Future<Map<String, dynamic>> undoLastCount(

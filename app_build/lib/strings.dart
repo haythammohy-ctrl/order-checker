@@ -246,10 +246,8 @@ const Map<String, List<String>> _s = {
   ],
   'lk_all': ['الكل', 'All'],
   'lk_pending': ['لم تتم مراجعتها', 'Not reviewed'],
-  'lk_short': ['نواقص', 'Shortages'],
-  'st_reviewed': ['تمت المراجعة', 'Reviewed'],
+  'st_counted': ['تم العد', 'Counted'],
   'st_pending': ['لم تتم', 'Pending'],
-  'st_short': ['بنواقص', 'With shortage'],
 
   // التقرير
   'report': ['التقرير', 'Report'],
@@ -378,8 +376,12 @@ const Map<String, List<String>> _s = {
     'هل تريد إيقاف المستخدم {name}؟',
     'Deactivate user {name}?',
   ],
-  'pallet_open': ['مفتوحة', 'open'],
-  'pallet_closed': ['مغلقة', 'closed'],
+  'sync_now': ['مزامنة الآن ({n})', 'Sync now ({n})'],
+  'synced': ['تمت مزامنة {n} عملية', '{n} operations synced'],
+  'offline_queued': [
+    'لا يوجد اتصال — تم الحفظ محلياً وسيتم الإرسال عند عودة الشبكة',
+    'Offline — saved locally, will send when connection returns',
+  ],
 
   // المستخدمون
   'users_title': ['إدارة المستخدمين', 'Manage users'],
