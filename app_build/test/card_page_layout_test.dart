@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -12,7 +12,24 @@ void main() {
   testWidgets('count card fits a 360px handheld viewport without overflow', (
     tester,
   ) async {
+    var failHeartbeat = false;
     final client = MockClient((request) async {
+      if (request.url.path.endsWith('/app_heartbeat')) {
+        if (failHeartbeat) {
+          return http.Response(
+            '{"message":"offline"}',
+            503,
+            request: request,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response(
+          'true',
+          200,
+          request: request,
+          headers: {'content-type': 'application/json'},
+        );
+      }
       final Object response = request.url.path.endsWith('/app_get_order_lines')
           ? [
               {
@@ -66,6 +83,7 @@ void main() {
             shortage: 0,
             lockedByName: null,
             lockedByMe: true,
+            createdAt: '2025-01-01T00:00:00Z',
             approvedAt: null,
             approvedByName: null,
           ),
@@ -114,6 +132,22 @@ void main() {
     }
     expect(find.byKey(const ValueKey('quantity_item_25')), findsOneWidget);
     expect(tester.takeException(), isNull);
+
+    failHeartbeat = true;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('Offline —'), findsOneWidget);
+    expect(find.byType(CardPage), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.byKey(const ValueKey('confirm_count_action')),
+          )
+          .onPressed,
+      isNotNull,
+    );
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

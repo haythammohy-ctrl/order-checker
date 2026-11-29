@@ -1,5 +1,6 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'design_components.dart';
 import 'strings.dart';
 
 class ExcelTable extends StatefulWidget {
@@ -76,7 +77,7 @@ class _ExcelTableState extends State<ExcelTable> {
                 children: [
                   TextField(
                     decoration: InputDecoration(
-                      prefixIcon: Icon(Icons.search),
+                      prefixIcon: const AppIcon(AppIcons.search),
                       hintText: tr('filter_values_search'),
                     ),
                     onChanged: (value) => updateDialog(() => query = value),
@@ -184,8 +185,8 @@ class _ExcelTableState extends State<ExcelTable> {
                       }),
                       visualDensity: VisualDensity.compact,
                       onPressed: () => _filterColumn(index),
-                      icon: Icon(
-                        Icons.filter_list,
+                      icon: AppIcon(
+                        AppIcons.filter,
                         size: 18,
                         color: _filters.containsKey(index)
                             ? Theme.of(context).colorScheme.primary

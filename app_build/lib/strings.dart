@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// اللغة الحالية: 'ar' (عربية فصحى) أو 'en' (English US). بتتحفظ على الجهاز.
@@ -65,6 +65,12 @@ const Map<String, List<String>> _s = {
 
   // قائمة الطلبات
   'welcome': ['مرحبًا {name}', 'Welcome, {name}'],
+  'orders_nav': ['الطلبات', 'Orders'],
+  'status_online': ['متصل', 'Online'],
+  'status_offline': ['غير متصل', 'Offline'],
+  'status_queue': ['طابور Offline: {n}', 'Offline queue: {n}'],
+  'status_lock_active': ['القفل نشط', 'Lock active'],
+  'status_lock_unverified': ['تعذر التحقق من القفل', 'Lock not verified'],
   'orders_search': [
     'ابحث برقم الطلب أو اسم الفرع',
     'Search by order number or branch',
@@ -76,6 +82,8 @@ const Map<String, List<String>> _s = {
     'Could not load orders. Check your connection.',
   ],
   'no_orders': ['لا توجد طلبات.', 'No orders.'],
+  'load_more': ['تحميل المزيد', 'Load more'],
+  'retry': ['إعادة المحاولة', 'Retry'],
   'branch_unknown': ['فرع غير محدد', 'Unknown branch'],
   'lines_total': ['{n} سطر', '{n} lines'],
   'reviewed_n': ['تمت مراجعة {n}', '{n} reviewed'],
@@ -200,14 +208,22 @@ const Map<String, List<String>> _s = {
     'Count does not match expected — recount and re-enter the quantity',
   ],
   'over_alert': [
-    'الكمية أكبر من المتاح (المتاح: {a}). لم يتم التسجيل',
-    'Quantity exceeds what is available (available: {a}). Not saved',
+    'الكمية أكبر من المتاح. لم يتم التسجيل',
+    'Quantity exceeds what is available. Not saved',
   ],
   'enter_qty': ['أدخل الكمية', 'Enter a quantity'],
   'all_done': ['اكتملت مراجعة جميع الأصناف', 'All items are reviewed'],
   'lock_lost': [
     'فقدت قفل هذا الطلب لأن مراجعًا آخر فتحه',
     'You lost the lock on this order',
+  ],
+  'heartbeat_offline': [
+    'Offline — تعذّر التحقق من قفل الطلب. يمكنك مواصلة العدّ؛ ستتم إعادة المحاولة.',
+    'Offline — Could not verify the order lock. You can continue counting; verification will retry.',
+  ],
+  'heartbeat_unverified': [
+    'تعذّر التحقق من قفل الطلب. يمكنك مواصلة العدّ، وسيُعاد التحقق.',
+    'Could not verify the order lock. You can continue counting; verification will retry.',
   ],
   'save_err': [
     'تعذّر الحفظ. تحقّق من الاتصال وأعد المحاولة',
@@ -223,9 +239,10 @@ const Map<String, List<String>> _s = {
   'camera_title': ['مسح الباركود', 'Scan barcode'],
 
   // نافذة الناقص
-  'shortage_title': [
-    'الكمية أقل من المتوقع',
-    'Quantity is lower than expected',
+  'shortage_title': ['يوجد نقص في الكمية', 'There is a quantity shortage'],
+  'shortage_damage_hint': [
+    'أدخل الكمية التالفة التي تراها فعليًا فقط. الكمية غير الموجودة تُسجل تلقائيًا.',
+    'Enter only the damaged quantity you actually see. Missing quantity is recorded automatically.',
   ],
   'shortage_info': [
     'المتوقع {e}  |  المعدود {c}  |  الناقص {g}',
@@ -381,6 +398,18 @@ const Map<String, List<String>> _s = {
   'offline_queued': [
     'لا يوجد اتصال — تم الحفظ محلياً وسيتم الإرسال عند عودة الشبكة',
     'Offline — saved locally, will send when connection returns',
+  ],
+  'offline_failed_count': [
+    'عمليات Offline فشلت نهائياً ({n})',
+    'Offline operations failed permanently ({n})',
+  ],
+  'offline_failed_title': [
+    'عمليات Offline لم تُقبل',
+    'Offline operations rejected',
+  ],
+  'offline_failed_notice': [
+    'رفض السيرفر {n} عملية نهائياً. افتح القائمة لعرض السبب.',
+    'The server permanently rejected {n} operation(s). Open the menu to see why.',
   ],
 
   // المستخدمون

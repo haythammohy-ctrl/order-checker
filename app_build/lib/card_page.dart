@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show compute, defaultTargetPlatform, kIsWeb, TargetPlatform;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:pdf/pdf.dart';
@@ -11,9 +11,11 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
 import 'api.dart';
+import 'design_components.dart';
 import 'excel_table.dart';
 import 'export_helper.dart';
 import 'lookup_page.dart';
+import 'offline_queue_failure.dart';
 import 'scanner_page.dart';
 import 'strings.dart';
 import 'theme.dart';
@@ -51,13 +53,19 @@ String _fmtTime(Object? iso) {
 class CardPage extends StatefulWidget {
   final OrderSummary order;
   final String palletNo;
-  const CardPage({super.key, required this.order, required this.palletNo});
+  final VoidCallback? onClose;
+  const CardPage({
+    super.key,
+    required this.order,
+    required this.palletNo,
+    this.onClose,
+  });
 
   @override
   State<CardPage> createState() => _CardPageState();
 }
 
-class _CardPageState extends State<CardPage> {
+class _CardPageState extends State<CardPage> with WidgetsBindingObserver {
   static const int _maxQuantity = 1000000;
 
   List<Line> _lines = [];
@@ -69,6 +77,10 @@ class _CardPageState extends State<CardPage> {
   bool _busy = false;
   bool _cumulativeScan = false;
   bool _palletContentsError = false;
+  bool _heartbeatOffline = false;
+  bool _heartbeatUnverified = false;
+  bool _heartbeatInFlight = false;
+  bool _lockLostHandled = false;
   String? _scanCountItem;
   int _scanCount = 0;
   String? _msg;
@@ -76,6 +88,7 @@ class _CardPageState extends State<CardPage> {
 
   // Offline queue sync
   int _offlineQueueCount = 0;
+  List<OfflineQueueFailure> _offlineFailures = [];
   Timer? _syncTimer;
 
   final _scan = TextEditingController();
@@ -93,6 +106,7 @@ class _CardPageState extends State<CardPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
     _checkOfflineQueue();
     _startPeriodicSync();
@@ -103,16 +117,20 @@ class _CardPageState extends State<CardPage> {
       if (!_scanFocus.hasFocus) _refocus();
     });
     // نبلّغ السيرفر إننا لسه شغالين على الطلب (القفل بيفك بعد 10 دقايق من غير نشاط)
-    _beat = Timer.periodic(const Duration(seconds: 60), (_) async {
-      try {
-        final ok = await Api.i.heartbeat(_work);
-        if (!ok && mounted) _lockLost();
-      } catch (_) {}
-    });
+    _beat = Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => _checkHeartbeat(),
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _checkHeartbeat();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _focusTimer?.cancel();
     _beat?.cancel();
     _syncTimer?.cancel();
@@ -126,7 +144,45 @@ class _CardPageState extends State<CardPage> {
 
   Future<void> _checkOfflineQueue() async {
     final count = await Api.i.getOfflineQueueCount();
-    if (mounted) setState(() => _offlineQueueCount = count);
+    final failures = await Api.i.getOfflineQueueFailures();
+    if (mounted) {
+      setState(() {
+        _offlineQueueCount = count;
+        _offlineFailures = failures;
+      });
+    }
+  }
+
+  Future<void> _checkHeartbeat() async {
+    if (!mounted ||
+        _heartbeatInFlight ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _heartbeatInFlight = true;
+    try {
+      final ok = await Api.i.heartbeat(_work);
+      if (!mounted) return;
+      if (!ok) {
+        _lockLost();
+        return;
+      }
+      if (_heartbeatOffline || _heartbeatUnverified) {
+        setState(() {
+          _heartbeatOffline = false;
+          _heartbeatUnverified = false;
+        });
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _heartbeatOffline = Api.i.isRetryableNetworkError(error);
+        _heartbeatUnverified = !_heartbeatOffline;
+      });
+    } finally {
+      _heartbeatInFlight = false;
+    }
   }
 
   void _startPeriodicSync() {
@@ -137,12 +193,54 @@ class _CardPageState extends State<CardPage> {
   }
 
   Future<void> _syncOfflineQueue() async {
+    final previousFailures = _offlineFailures
+        .map((failure) => failure.txId)
+        .toSet();
     final synced = await Api.i.syncOfflineQueue();
-    if (synced > 0 && mounted) {
-      await _checkOfflineQueue();
+    if (!mounted) return;
+    await _checkOfflineQueue();
+    if (!mounted) return;
+    final newFailures = _offlineFailures
+        .where((failure) => !previousFailures.contains(failure.txId))
+        .length;
+    if (newFailures > 0) {
+      _flash(tr('offline_failed_notice', {'n': newFailures}), _Level.bad);
+    } else if (synced > 0) {
       _flash(tr('synced', {'n': synced}), _Level.ok);
       await _load(); // refresh lines to reflect synced counts
     }
+  }
+
+  Future<void> _showOfflineFailures() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(tr('offline_failed_title')),
+        content: SizedBox(
+          width: 420,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 400),
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (final failure in _offlineFailures)
+                  ListTile(
+                    dense: true,
+                    title: Text(failure.reason),
+                    subtitle: Text(failure.txId),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(tr('close')),
+          ),
+        ],
+      ),
+    );
   }
 
   void _refocus() => _scanFocus.requestFocus();
@@ -212,10 +310,15 @@ class _CardPageState extends State<CardPage> {
   }
 
   void _lockLost() {
+    if (_lockLostHandled || !mounted) return;
+    _lockLostHandled = true;
+    _beat?.cancel();
     _flash(tr('lock_lost'), _Level.bad);
-    Future.delayed(const Duration(seconds: 2), () {
-      if (mounted) Navigator.of(context).maybePop();
-    });
+    if (widget.onClose != null) {
+      widget.onClose!();
+    } else {
+      Navigator.of(context).maybePop();
+    }
   }
 
   Future<void> _load() async {
@@ -398,28 +501,20 @@ class _CardPageState extends State<CardPage> {
           await _checkOfflineQueue();
           await _afterOk(l, q, nf, dmg, r);
           _flash(tr('offline_queued'), _Level.warn);
-        case 'recount':
-          _pendingTxId = null;
-          _recountAsked.add(l.item);
-          _clearQuantity();
-          _flash(tr('recount_prompt'), _Level.warn);
-          WidgetsBinding.instance.addPostFrameCallback((_) => _refocus());
         case 'over':
           _pendingTxId = null;
-          final excess = q - (r.available ?? 0);
-          final excessQty = excess <= 0 ? 1 : excess.ceil();
-          if (await _confirmOverPick(excessQty) && mounted) {
+          if (await _confirmOverPick(1) && mounted) {
             try {
               final result = await Api.i.logScanIncident(
                 _work,
                 incident: 'over_pick',
                 item: l.item,
-                quantity: excessQty,
+                quantity: 1,
               );
               if (!mounted) return;
               _flash(
                 result['status'] == 'ok'
-                    ? tr('over_pick_logged', {'n': excessQty})
+                    ? tr('over_pick_logged', {'n': 1})
                     : tr('scan_incident_error'),
                 result['status'] == 'ok' ? _Level.warn : _Level.bad,
               );
@@ -427,12 +522,20 @@ class _CardPageState extends State<CardPage> {
               if (mounted) _flash(tr('scan_incident_error'), _Level.bad);
             }
           } else if (mounted) {
-            _flash(tr('over_alert', {'a': r.available ?? 0}), _Level.bad);
+            _flash(tr('over_alert'), _Level.bad);
           }
+        case 'recount_required':
+        case 'recount':
+          _pendingTxId = null;
+          _recountAsked.add(l.item);
+          _clearQuantity();
+          _flash(tr('recount_prompt'), _Level.warn);
+          WidgetsBinding.instance.addPostFrameCallback((_) => _refocus());
         case 'shortage':
           _pendingTxId = null;
-          final alloc = await _shortageSheet(r);
+          final alloc = await _shortageSheet();
           if (alloc != null && mounted) {
+            _recountAsked.add(l.item);
             await _submit(
               l,
               q,
@@ -632,7 +735,7 @@ class _CardPageState extends State<CardPage> {
                                   value = '';
                                   error = null;
                                 }),
-                                icon: const Icon(Icons.clear_all),
+                                icon: const AppIcon(AppIcons.clear),
                               )
                             else if (digit == 'backspace')
                               IconButton(
@@ -647,7 +750,7 @@ class _CardPageState extends State<CardPage> {
                                         );
                                         error = null;
                                       }),
-                                icon: const Icon(Icons.backspace_outlined),
+                                icon: const AppIcon(AppIcons.backspace),
                               )
                             else
                               FilledButton(
@@ -697,7 +800,7 @@ class _CardPageState extends State<CardPage> {
               child: IconButton.filledTonal(
                 key: const ValueKey('quantity_minus'),
                 onPressed: _busy ? null : () => _adjustQuantity(-1),
-                icon: const Icon(Icons.remove),
+                icon: const AppIcon(AppIcons.minus),
               ),
             ),
             Expanded(
@@ -728,8 +831,8 @@ class _CardPageState extends State<CardPage> {
                             height: 62,
                             child: Center(
                               child: isCalculator
-                                  ? Icon(
-                                      Icons.calculate_outlined,
+                                  ? AppIcon(
+                                      AppIcons.calculator,
                                       size: 38,
                                       color: Theme.of(context)
                                           .colorScheme
@@ -759,7 +862,7 @@ class _CardPageState extends State<CardPage> {
               child: IconButton.filledTonal(
                 key: const ValueKey('quantity_plus'),
                 onPressed: _busy ? null : () => _adjustQuantity(1),
-                icon: const Icon(Icons.add),
+                icon: const AppIcon(AppIcons.add),
               ),
             ),
           ],
@@ -780,8 +883,8 @@ class _CardPageState extends State<CardPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _refocus());
   }
 
-  /// نافذة الناقص: تقسيم الكمية الناقصة بين NOT FOUND و DAMAGE. بترجّع (nf, damage) أو null لو اتلغت.
-  Future<_ShortageAllocation?> _shortageSheet(ConfirmResult r) {
+  /// نافذة الناقص: تدخل الكمية التالفة فقط؛ NOT FOUND يُحسَب بالسيرفر.
+  Future<_ShortageAllocation?> _shortageSheet() {
     return showModalBottomSheet<_ShortageAllocation>(
       context: context,
       isScrollControlled: true,
@@ -791,11 +894,7 @@ class _CardPageState extends State<CardPage> {
           padding: EdgeInsets.only(
             bottom: MediaQuery.of(ctx).viewInsets.bottom,
           ),
-          child: _ShortageSheet(
-            expected: r.expected ?? 0,
-            counted: r.countedTotal ?? 0,
-            gap: r.gap ?? 0,
-          ),
+          child: const _ShortageSheet(),
         ),
       ),
     );
@@ -953,7 +1052,11 @@ class _CardPageState extends State<CardPage> {
       if (result['status'] == 'ok') {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(tr('approved_success'))));
-        Navigator.of(context).pop();
+        if (widget.onClose != null) {
+          widget.onClose!();
+        } else {
+          Navigator.of(context).pop();
+        }
         return;
       }
       final message = switch (result['status']) {
@@ -1166,7 +1269,7 @@ class _CardPageState extends State<CardPage> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Icon(Icons.print_outlined),
+                          const AppIcon(AppIcons.print),
                           const SizedBox(width: 8),
                           Text(tr('print_label')),
                         ],
@@ -1199,7 +1302,7 @@ class _CardPageState extends State<CardPage> {
                                       headers: totalHeaders,
                                       rows: visibleTotalRows,
                                     ),
-                                    icon: const Icon(Icons.table_view),
+                                    icon: const AppIcon(AppIcons.table),
                                     label: Text(tr('export_excel')),
                                   ),
                                   const SizedBox(height: 8),
@@ -1222,7 +1325,7 @@ class _CardPageState extends State<CardPage> {
                                       headers: detailHeaders,
                                       rows: visibleDetailRows,
                                     ),
-                                    icon: const Icon(Icons.table_view),
+                                    icon: const AppIcon(AppIcons.table),
                                     label: Text(tr('export_excel')),
                                   ),
                                   const SizedBox(height: 8),
@@ -1285,10 +1388,10 @@ class _CardPageState extends State<CardPage> {
                       itemBuilder: (context, index) {
                         final photo = photos[index];
                         return ListTile(
-                          leading: Icon(
+                          leading: AppIcon(
                             photo['has_photo'] == true
-                                ? Icons.image_outlined
-                                : Icons.notes_outlined,
+                                ? AppIcons.image
+                                : AppIcons.notes,
                           ),
                           title: Text(
                             '${photo['item']} · ${photo['reason']}',
@@ -1302,7 +1405,7 @@ class _CardPageState extends State<CardPage> {
                             }),
                           ),
                           trailing: photo['has_photo'] == true
-                              ? const Icon(Icons.open_in_new)
+                              ? const AppIcon(AppIcons.open)
                               : null,
                           onTap: photo['has_photo'] == true
                               ? () => _viewDamagePhoto(
@@ -1513,12 +1616,12 @@ class _CardPageState extends State<CardPage> {
                         headers: headers,
                         rows: visibleRows,
                       ),
-                      icon: const Icon(Icons.table_view),
+                      icon: const AppIcon(AppIcons.table),
                       label: Text(tr('export_excel')),
                     ),
                     OutlinedButton.icon(
                       onPressed: printPdf,
-                      icon: const Icon(Icons.picture_as_pdf),
+                      icon: const AppIcon(AppIcons.filePdf),
                       label: Text(tr('print_pdf')),
                     ),
                   ],
@@ -1694,12 +1797,12 @@ class _CardPageState extends State<CardPage> {
                   children: [
                     FilledButton.icon(
                       onPressed: export,
-                      icon: const Icon(Icons.table_view),
+                      icon: const AppIcon(AppIcons.table),
                       label: Text(tr('export_excel')),
                     ),
                     OutlinedButton.icon(
                       onPressed: printPdf,
-                      icon: const Icon(Icons.picture_as_pdf),
+                      icon: const AppIcon(AppIcons.filePdf),
                       label: Text(tr('print_pdf')),
                     ),
                   ],
@@ -1719,6 +1822,69 @@ class _CardPageState extends State<CardPage> {
   };
   Color get _bannerFg => _lvl == _Level.warn ? maroon : Colors.white;
 
+  Widget _statusChip(
+    String label,
+    AppIconData icon,
+    Color foreground,
+    Color background,
+  ) => Container(
+    constraints: const BoxConstraints(minHeight: 36),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    decoration: BoxDecoration(
+      color: background,
+      borderRadius: BorderRadius.circular(20),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AppIcon(icon, size: 17, color: foreground),
+        const SizedBox(width: 6),
+        Text(
+          label,
+          style: TextStyle(
+            color: foreground,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _connectionStatusBar() {
+    final offline = _heartbeatOffline || _offlineQueueCount > 0;
+    final lockUnverified = _heartbeatOffline || _heartbeatUnverified;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          _statusChip(
+            tr(offline ? 'status_offline' : 'status_online'),
+            offline ? AppIcons.wifiSlash : AppIcons.wifi,
+            offline ? badRed : okGreen,
+            offline ? badRedPale : okGreenPale,
+          ),
+          _statusChip(
+            tr('status_queue', {'n': _offlineQueueCount}),
+            AppIcons.database,
+            primaryBlue,
+            primaryBlue.withValues(alpha: 0.1),
+          ),
+          _statusChip(
+            tr(
+              lockUnverified ? 'status_lock_unverified' : 'status_lock_active',
+            ),
+            lockUnverified ? AppIcons.warning : AppIcons.checkCircle,
+            lockUnverified ? badRed : okGreen,
+            lockUnverified ? badRedPale : okGreenPale,
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -1729,6 +1895,13 @@ class _CardPageState extends State<CardPage> {
         return Scaffold(
           appBar: AppBar(
             toolbarHeight: 64,
+            leading: widget.onClose == null
+                ? null
+                : IconButton(
+                    tooltip: tr('close'),
+                    onPressed: widget.onClose,
+                    icon: const AppIcon(AppIcons.close),
+                  ),
             title: FittedBox(
               fit: BoxFit.scaleDown,
               alignment: AlignmentDirectional.centerStart,
@@ -1744,7 +1917,7 @@ class _CardPageState extends State<CardPage> {
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
-                      color: cream.withValues(alpha: 0.85),
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -1755,7 +1928,7 @@ class _CardPageState extends State<CardPage> {
               IconButton(
                 tooltip: tr('refresh'),
                 onPressed: _loading || _busy ? null : _load,
-                icon: const Icon(Icons.refresh),
+                icon: const AppIcon(AppIcons.refresh),
               ),
               PopupMenuButton<String>(
                 onSelected: (v) {
@@ -1767,6 +1940,7 @@ class _CardPageState extends State<CardPage> {
                   if (v == 'invoice') _invoice();
                   if (v == 'damage_photos') _showDamagePhotos();
                   if (v == 'sync') _syncOfflineQueue();
+                  if (v == 'offline_failures') _showOfflineFailures();
                 },
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'report', child: Text(tr('report'))),
@@ -1790,6 +1964,15 @@ class _CardPageState extends State<CardPage> {
                       value: 'sync',
                       child: Text(tr('sync_now', {'n': _offlineQueueCount})),
                     ),
+                  if (_offlineFailures.isNotEmpty)
+                    PopupMenuItem(
+                      value: 'offline_failures',
+                      child: Text(
+                        tr('offline_failed_count', {
+                          'n': _offlineFailures.length,
+                        }),
+                      ),
+                    ),
                   if (Api.i.isAdmin && _lines.isNotEmpty && _pending.isEmpty)
                     PopupMenuItem(
                       value: 'approve',
@@ -1808,13 +1991,10 @@ class _CardPageState extends State<CardPage> {
                     padding: const EdgeInsets.all(8),
                     child: Column(
                       children: [
+                        _connectionStatusBar(),
                         Row(
                           children: [
-                            const Icon(
-                              Icons.inventory_2_outlined,
-                              size: 18,
-                              color: orangeLight,
-                            ),
+                            const AppIcon(AppIcons.inventory, size: 18),
                             const SizedBox(width: 6),
                             Expanded(
                               child: ltrText(
@@ -1834,26 +2014,23 @@ class _CardPageState extends State<CardPage> {
                               tooltip: tr('new_pallet'),
                               visualDensity: VisualDensity.compact,
                               constraints: const BoxConstraints.tightFor(
-                                width: 40,
-                                height: 40,
+                                width: 48,
+                                height: 48,
                               ),
                               padding: EdgeInsets.zero,
                               onPressed: _busy ? null : _newPallet,
-                              icon: const Icon(
-                                Icons.add_box_outlined,
-                                size: 20,
-                              ),
+                              icon: const AppIcon(AppIcons.add, size: 20),
                             ),
                             IconButton(
                               tooltip: tr('reopen_last_pallet'),
                               visualDensity: VisualDensity.compact,
                               constraints: const BoxConstraints.tightFor(
-                                width: 40,
-                                height: 40,
+                                width: 48,
+                                height: 48,
                               ),
                               padding: EdgeInsets.zero,
                               onPressed: _busy ? null : _reopenLastPallet,
-                              icon: const Icon(Icons.undo, size: 20),
+                              icon: const AppIcon(AppIcons.undo, size: 20),
                             ),
                           ],
                         ),
@@ -1861,6 +2038,27 @@ class _CardPageState extends State<CardPage> {
                         LinearProgressIndicator(
                           value: total == 0 ? 0 : reviewed / total,
                         ),
+                        if (_heartbeatOffline || _heartbeatUnverified)
+                          Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.only(top: 6),
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: warnYellow,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              tr(
+                                _heartbeatOffline
+                                    ? 'heartbeat_offline'
+                                    : 'heartbeat_unverified',
+                              ),
+                              style: const TextStyle(
+                                color: maroon,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
                         const SizedBox(height: 8),
                         SizedBox(
                           width: double.infinity,
@@ -1907,7 +2105,7 @@ class _CardPageState extends State<CardPage> {
                           autofocus: true,
                           keyboardType: TextInputType.none,
                           decoration: InputDecoration(
-                            prefixIcon: const Icon(Icons.qr_code_scanner),
+                            prefixIcon: const AppIcon(AppIcons.barcode),
                             labelText: tr('scan_field'),
                             isDense: true,
                           ),
@@ -1932,19 +2130,19 @@ class _CardPageState extends State<CardPage> {
       IconButton.outlined(
         tooltip: tr('prev'),
         onPressed: () => _step(-1),
-        icon: const Icon(Icons.chevron_left),
+        icon: const AppIcon(AppIcons.caretLeft),
       ),
       const SizedBox(width: 6),
       IconButton.outlined(
         tooltip: tr('next'),
         onPressed: () => _step(1),
-        icon: const Icon(Icons.chevron_right),
+        icon: const AppIcon(AppIcons.caretRight),
       ),
       const SizedBox(width: 8),
       Expanded(
         child: OutlinedButton.icon(
           onPressed: _lookup,
-          icon: const Icon(Icons.search, size: 18),
+          icon: const AppIcon(AppIcons.search, size: 18),
           label: Text(tr('lookup')),
         ),
       ),
@@ -2013,10 +2211,10 @@ class _CardPageState extends State<CardPage> {
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(
+        AppIcon(
           _lines.isNotEmpty && _pending.isEmpty
-              ? Icons.check_circle
-              : Icons.qr_code_scanner,
+              ? AppIcons.checkCircle
+              : AppIcons.barcode,
           size: 88,
           color: _lines.isNotEmpty && _pending.isEmpty
               ? okGreen
@@ -2048,212 +2246,203 @@ class _CardPageState extends State<CardPage> {
 
   Widget _card(Line l) {
     return SingleChildScrollView(
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                tr('sku'),
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w700,
-                ),
+      child: GlassCard(
+        margin: EdgeInsets.zero,
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              tr('sku'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 11,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontWeight: FontWeight.w700,
               ),
-              ltrText(
-                l.item,
-                align: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.w800,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
+            ),
+            ltrText(
+              l.item,
+              align: TextAlign.center,
+              style: TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.w800,
+                color: Theme.of(context).colorScheme.primary,
               ),
-              const SizedBox(height: 4),
-              ltrText(
-                l.description.isEmpty ? '—' : l.description,
-                align: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
+            ),
+            const SizedBox(height: 4),
+            ltrText(
+              l.description.isEmpty ? '—' : l.description,
+              align: TextAlign.center,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                _chip(
+                  tr(l.hasPick ? 'pick_closed' : 'pick_open'),
+                  l.hasPick ? okGreenPale : warnYellowPale,
+                  l.hasPick ? okGreen : Theme.of(context).colorScheme.onSurface,
                 ),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 6,
-                runSpacing: 4,
-                children: [
-                  _chip(
-                    tr(l.hasPick ? 'pick_closed' : 'pick_open'),
-                    l.hasPick ? okGreenPale : warnYellowPale,
-                    l.hasPick
-                        ? okGreen
-                        : Theme.of(context).colorScheme.onSurface,
+                if (l.barcodes.isNotEmpty)
+                  Container(
+                    constraints: const BoxConstraints(maxWidth: 250),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.05),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Directionality(
+                      textDirection: Lang.i.dir,
+                      child: Text(
+                        '${tr('barcode_label')}: ${l.barcodes.take(2).join(' · ')}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                   ),
-                  if (l.barcodes.isNotEmpty)
-                    Container(
-                      constraints: const BoxConstraints(maxWidth: 250),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.05),
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Directionality(
-                        textDirection: Lang.i.dir,
+              ],
+            ),
+            if (l.imageUrl.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Center(
+                child: SizedBox(
+                  height: 120,
+                  child: Image.network(
+                    l.imageUrl,
+                    webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
+                    width: double.infinity,
+                    cacheHeight: 480,
+                    fit: BoxFit.contain,
+                    loadingBuilder: (context, child, progress) {
+                      if (progress == null) return child;
+                      return const Center(
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      );
+                    },
+                    errorBuilder: (context, error, stackTrace) => SizedBox(
+                      height: 72,
+                      child: Center(
                         child: Text(
-                          '${tr('barcode_label')}: ${l.barcodes.take(2).join(' · ')}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
+                          tr('image_unavailable'),
+                          style: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                            fontSize: 13,
                           ),
                         ),
                       ),
                     ),
-                ],
+                  ),
+                ),
               ),
-              if (l.imageUrl.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Center(
-                  child: SizedBox(
-                    height: 120,
-                    child: Image.network(
-                      l.imageUrl,
-                      webHtmlElementStrategy: WebHtmlElementStrategy.prefer,
-                      width: double.infinity,
-                      cacheHeight: 480,
-                      fit: BoxFit.contain,
-                      loadingBuilder: (context, child, progress) {
-                        if (progress == null) return child;
-                        return const Center(
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        );
-                      },
-                      errorBuilder: (context, error, stackTrace) => SizedBox(
-                        height: 72,
-                        child: Center(
-                          child: Text(
-                            tr('image_unavailable'),
-                            style: TextStyle(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                if (l.counted > 0)
+                  _chip(
+                    tr('counted_earlier', {'n': l.counted}),
+                    okGreenPale,
+                    okGreen,
+                  ),
+                if (l.notFound > 0)
+                  _chip(
+                    tr('nf_chip', {'n': l.notFound}),
+                    warnYellowPale,
+                    Theme.of(context).colorScheme.onSurface,
+                  ),
+                if (l.damage > 0)
+                  _chip(tr('dmg_chip', {'n': l.damage}), badRedPale, badRed),
+              ],
+            ),
+            const SizedBox(height: 8),
+            InkWell(
+              onTap: _toggleCumulativeScan,
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(
+                  children: [
+                    AppIcon(
+                      _cumulativeScan ? AppIcons.checkSquare : AppIcons.square,
+                      size: 20,
+                      color: _cumulativeScan
+                          ? Theme.of(context).colorScheme.primary
+                          : Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      tr('scan_plus_one'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
                       ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            _quantitySelector(),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 48,
+                    child: FilledButton(
+                      key: const ValueKey('confirm_count_action'),
+                      onPressed: _busy ? null : _confirm,
+                      child: _busy
+                          ? const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Text(
+                              tr('confirm_qty'),
+                              style: const TextStyle(fontSize: 16),
+                            ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: tr('undo'),
+                  child: OutlinedButton.icon(
+                    onPressed:
+                        _busy ||
+                            (l.counted <= 0 && l.damage <= 0 && l.notFound <= 0)
+                        ? null
+                        : _undoLastCount,
+                    icon: const AppIcon(AppIcons.undo, size: 17),
+                    label: Text(tr('undo_short')),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(76, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
                     ),
                   ),
                 ),
               ],
-              const SizedBox(height: 8),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  if (l.counted > 0)
-                    _chip(
-                      tr('counted_earlier', {'n': l.counted}),
-                      okGreenPale,
-                      okGreen,
-                    ),
-                  if (l.notFound > 0)
-                    _chip(
-                      tr('nf_chip', {'n': l.notFound}),
-                      warnYellowPale,
-                      Theme.of(context).colorScheme.onSurface,
-                    ),
-                  if (l.damage > 0)
-                    _chip(tr('dmg_chip', {'n': l.damage}), badRedPale, badRed),
-                ],
-              ),
-              const SizedBox(height: 8),
-              InkWell(
-                onTap: _toggleCumulativeScan,
-                borderRadius: BorderRadius.circular(8),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Row(
-                    children: [
-                      Icon(
-                        _cumulativeScan
-                            ? Icons.check_box
-                            : Icons.check_box_outline_blank,
-                        size: 20,
-                        color: _cumulativeScan
-                            ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        tr('scan_plus_one'),
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              _quantitySelector(),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 48,
-                      child: FilledButton(
-                        onPressed: _busy ? null : _confirm,
-                        child: _busy
-                            ? const SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2.5,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Text(
-                                tr('confirm_qty'),
-                                style: const TextStyle(fontSize: 16),
-                              ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Tooltip(
-                    message: tr('undo'),
-                    child: OutlinedButton.icon(
-                      onPressed:
-                          _busy ||
-                              (l.counted <= 0 &&
-                                  l.damage <= 0 &&
-                                  l.notFound <= 0)
-                          ? null
-                          : _undoLastCount,
-                      icon: const Icon(Icons.undo, size: 17),
-                      label: Text(tr('undo_short')),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(76, 48),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -2276,35 +2465,23 @@ class _ShortageAllocation {
 
 /// نافذة الناقص: المتوقع / المعدود / الناقص، وتقسيمه بين NOT FOUND و DAMAGE.
 class _ShortageSheet extends StatefulWidget {
-  final num expected;
-  final num counted;
-  final num gap;
-  const _ShortageSheet({
-    required this.expected,
-    required this.counted,
-    required this.gap,
-  });
+  const _ShortageSheet();
 
   @override
   State<_ShortageSheet> createState() => _ShortageSheetState();
 }
 
 class _ShortageSheetState extends State<_ShortageSheet> {
-  final _nf = TextEditingController(text: '0');
   final _dm = TextEditingController(text: '0');
   final _reason = TextEditingController();
   Uint8List? _photo;
   bool _photoBusy = false;
   String? _photoError;
 
-  int get _gap => widget.gap.toInt();
-  int get _nfV => int.tryParse(_nf.text) ?? 0;
   int get _dmV => int.tryParse(_dm.text) ?? 0;
-  int get _rest => _gap - _nfV - _dmV;
 
   @override
   void dispose() {
-    _nf.dispose();
     _dm.dispose();
     _reason.dispose();
     super.dispose();
@@ -2340,7 +2517,7 @@ class _ShortageSheetState extends State<_ShortageSheet> {
     }
   }
 
-  Widget _row(String label, TextEditingController c, VoidCallback all) => Row(
+  Widget _row(String label, TextEditingController c) => Row(
     children: [
       Expanded(
         flex: 3,
@@ -2360,14 +2537,11 @@ class _ShortageSheetState extends State<_ShortageSheet> {
           onChanged: (_) => setState(() {}),
         ),
       ),
-      const SizedBox(width: 8),
-      OutlinedButton(onPressed: all, child: Text(tr('all_btn'))),
     ],
   );
 
   @override
   Widget build(BuildContext context) {
-    final rest = _rest;
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(18),
@@ -2380,23 +2554,9 @@ class _ShortageSheetState extends State<_ShortageSheet> {
               style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 6),
-            Text(
-              tr('shortage_info', {
-                'e': widget.expected,
-                'c': widget.counted,
-                'g': widget.gap,
-              }),
-            ),
+            Text(tr('shortage_damage_hint')),
             const SizedBox(height: 14),
-            _row(tr('not_found'), _nf, () {
-              final v = (_gap - _dmV).clamp(0, _gap);
-              setState(() => _nf.text = '$v');
-            }),
-            const SizedBox(height: 10),
-            _row(tr('damage'), _dm, () {
-              final v = (_gap - _nfV).clamp(0, _gap);
-              setState(() => _dm.text = '$v');
-            }),
+            _row(tr('damage'), _dm),
             if (_dmV > 0) ...[
               const SizedBox(height: 10),
               TextField(
@@ -2418,7 +2578,7 @@ class _ShortageSheetState extends State<_ShortageSheet> {
                         height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Icon(Icons.add_a_photo_outlined),
+                    : const AppIcon(AppIcons.cameraPlus),
                 label: Text(
                   _photo == null
                       ? tr('damage_photo_add')
@@ -2440,14 +2600,6 @@ class _ShortageSheetState extends State<_ShortageSheet> {
                 ),
             ],
             const SizedBox(height: 10),
-            Text(
-              tr('unclassified', {'n': rest}),
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                color: rest == 0 ? okGreen : badRed,
-              ),
-            ),
-            const SizedBox(height: 12),
             Row(
               children: [
                 Expanded(
@@ -2460,13 +2612,12 @@ class _ShortageSheetState extends State<_ShortageSheet> {
                 Expanded(
                   child: FilledButton(
                     onPressed:
-                        rest == 0 &&
-                            (_dmV == 0 || _reason.text.trim().isNotEmpty) &&
+                        (_dmV == 0 || _reason.text.trim().isNotEmpty) &&
                             !_photoBusy
                         ? () => Navigator.pop(
                             context,
                             _ShortageAllocation(
-                              notFound: _nfV,
+                              notFound: 0,
                               damage: _dmV,
                               reason: _reason.text.trim(),
                               photo: _photo,

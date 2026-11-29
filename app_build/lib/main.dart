@@ -1,13 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'api.dart';
 import 'card_page.dart';
 import 'config.dart';
+import 'design_components.dart';
 import 'strings.dart';
 import 'theme.dart';
 import 'data_page.dart';
@@ -22,6 +23,7 @@ Future<void> main() async {
     url: supabaseUrl,
     publishableKey: supabasePublishableKey,
   );
+  await Api.i.initializeOfflineQueue();
   runApp(const App());
 }
 
@@ -40,6 +42,12 @@ class App extends StatelessWidget {
           theme: buildTheme(),
           darkTheme: buildTheme(dark: true),
           themeMode: AppAppearance.i.themeMode,
+          routes: {
+            '/orders': (_) => const OrdersPage(),
+            '/data': (_) => const DataPage(),
+            '/users': (_) => const UsersPage(),
+            '/kpi': (_) => const KpiPage(),
+          },
           builder: (c, w) =>
               Directionality(textDirection: Lang.i.dir, child: w!),
           home: const Splash(),
@@ -122,7 +130,8 @@ class _LoginPageState extends State<LoginPage> {
               Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 360),
-                  child: Padding(
+                  child: GlassCard(
+                    margin: const EdgeInsets.all(24),
                     padding: const EdgeInsets.all(24),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -175,10 +184,21 @@ class OrdersPage extends StatefulWidget {
   State<OrdersPage> createState() => _OrdersPageState();
 }
 
-class _OrdersPageState extends State<OrdersPage> {
+class _OrdersPageState extends State<OrdersPage> with WidgetsBindingObserver {
+  static const int _ordersPageSize = 100;
+
   List<OrderSummary> _orders = [];
   bool _loading = true;
   bool _error = false;
+  bool _loadingMore = false;
+  bool _loadMoreError = false;
+  bool _hasMore = true;
+  bool _isForeground = true;
+  bool _refreshing = false;
+  bool _searchExpanded = false;
+  OrderCursor? _cursor;
+  Widget? _splitCard;
+  int _loadGeneration = 0;
   String _status = 'open'; // open | all
   final _search = TextEditingController();
   Timer? _debounce;
@@ -187,45 +207,126 @@ class _OrdersPageState extends State<OrdersPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
-    // تحديث تلقائي عشان يشوف التقدم وحالة القفل
-    _auto = Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => _load(silent: true),
-    );
+    _auto = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_isOrdersPageVisible) {
+        _load(silent: true, refreshOnly: true);
+      }
+    });
+  }
+
+  bool get _isOrdersPageVisible =>
+      mounted &&
+      _isForeground &&
+      !_loading &&
+      !_loadingMore &&
+      !_refreshing &&
+      (ModalRoute.of(context)?.isCurrent ?? false);
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isForeground = state == AppLifecycleState.resumed;
+    if (_isForeground && _isOrdersPageVisible) {
+      _load(silent: true, refreshOnly: true);
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _debounce?.cancel();
     _auto?.cancel();
     _search.dispose();
     super.dispose();
   }
 
-  Future<void> _load({bool silent = false}) async {
-    if (!silent) {
+  Future<void> _load({
+    bool silent = false,
+    bool append = false,
+    bool refreshOnly = false,
+  }) async {
+    if (append && (_loadingMore || !_hasMore || _loading || _refreshing)) {
+      return;
+    }
+    if (refreshOnly && (_loading || _loadingMore || _refreshing)) return;
+    final generation = append ? _loadGeneration : ++_loadGeneration;
+    if (append) {
+      setState(() {
+        _loadingMore = true;
+        _loadMoreError = false;
+      });
+    } else if (refreshOnly) {
+      _refreshing = true;
+    } else {
+      _loadingMore = false;
+      _loadMoreError = false;
+    }
+    if (!silent && !append) {
       setState(() {
         _loading = true;
         _error = false;
       });
     }
     try {
-      final os = await Api.i.orders(
+      final page = await Api.i.orders(
         status: _status,
         search: _search.text.trim(),
+        cursor: append ? _cursor : null,
+        limit: _ordersPageSize,
       );
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
-        _orders = os;
+        if (append) {
+          final existingIds = _orders.map((order) => order.workId).toSet();
+          _orders.addAll(
+            page.orders.where((order) => existingIds.add(order.workId)),
+          );
+        } else if (refreshOnly) {
+          final refreshedIds = page.orders.map((order) => order.workId).toSet();
+          _orders = [
+            ...page.orders,
+            ..._orders.where((order) => !refreshedIds.contains(order.workId)),
+          ];
+        } else {
+          _orders = page.orders;
+        }
+        _cursor = append || refreshOnly
+            ? (_orders.isEmpty ? null : OrderCursor.after(_orders.last))
+            : page.nextCursor;
+        _hasMore = append
+            ? page.hasMore
+            : refreshOnly
+            ? page.hasMore || (_hasMore && _orders.length > _ordersPageSize)
+            : page.hasMore;
         _error = false;
+        _loadMoreError = false;
       });
     } catch (_) {
-      if (mounted && !silent) setState(() => _error = true);
+      if (mounted && generation == _loadGeneration) {
+        setState(() {
+          if (append) {
+            _loadMoreError = true;
+          } else if (!silent) {
+            _error = true;
+          }
+        });
+      }
     } finally {
-      if (mounted && !silent) setState(() => _loading = false);
+      if (refreshOnly) _refreshing = false;
+      if (mounted && generation == _loadGeneration) {
+        setState(() {
+          if (append) {
+            _loadingMore = false;
+          } else if (!silent) {
+            _loading = false;
+          }
+        });
+      }
     }
   }
+
+  Future<void> _loadMore() => _load(append: true);
 
   void _toast(String m) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
@@ -254,6 +355,21 @@ class _OrdersPageState extends State<OrdersPage> {
       }
       if (r['status'] != 'ok') {
         _toast(tr('open_err'));
+        return;
+      }
+      if (MediaQuery.sizeOf(context).width >= 1280) {
+        setState(() {
+          _splitCard = CardPage(
+            key: ValueKey(o.workId),
+            order: o,
+            palletNo: r['pallet_no'] as String,
+            onClose: () {
+              if (!mounted) return;
+              setState(() => _splitCard = null);
+              _load(silent: true, refreshOnly: true);
+            },
+          );
+        });
         return;
       }
       await Navigator.of(context).push(
@@ -304,207 +420,271 @@ class _OrdersPageState extends State<OrdersPage> {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: Lang.i,
-      builder: (context, _) => Scaffold(
-        appBar: AppBar(
-          toolbarHeight: 64,
-          title: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: AlignmentDirectional.centerStart,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
-                Text(
-                  tr('welcome', {'name': Api.i.name ?? ''}),
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: cream.withValues(alpha: 0.8),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            const LangButton(),
-            IconButton(
-              tooltip: tr('refresh'),
-              onPressed: _load,
-              icon: const Icon(Icons.refresh),
-            ),
-            IconButton(
-              tooltip: tr('logout'),
-              onPressed: () async {
-                await Api.i.logout();
-                if (!context.mounted) return;
-                Navigator.of(context).pushReplacement(
-                  MaterialPageRoute(builder: (_) => const LoginPage()),
-                );
-              },
-              icon: const Icon(Icons.logout),
-            ),
-          ],
-        ),
-        drawer: Drawer(
-          child: SafeArea(
-            child: Column(
-              children: [
-                DrawerHeader(
-                  child: Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
-                        const SizedBox(height: 8),
-                        Text(tr('welcome', {'name': Api.i.name ?? ''})),
-                      ],
-                    ),
-                  ),
-                ),
-                SwitchListTile(
-                  secondary: Icon(
-                    AppAppearance.i.darkMode
-                        ? Icons.dark_mode_outlined
-                        : Icons.light_mode_outlined,
-                  ),
-                  title: Text(tr('dark_mode')),
-                  subtitle: Text(tr('dark_mode_hint')),
-                  value: AppAppearance.i.darkMode,
-                  onChanged: AppAppearance.i.toggleDarkMode,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.language),
-                  title: Text(tr('language')),
-                  trailing: Text(tr('lang_toggle')),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Lang.i.toggle();
-                  },
-                ),
-                if (Api.i.isAdmin) const Divider(),
-                if (Api.i.isAdmin)
-                  ListTile(
-                    leading: const Icon(Icons.storage),
-                    title: Text(tr('data')),
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => const DataPage()),
-                      );
-                    },
-                  ),
-                if (Api.i.isAdmin)
-                  ListTile(
-                    leading: const Icon(Icons.manage_accounts),
-                    title: Text(tr('users')),
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => const UsersPage()),
-                      );
-                    },
-                  ),
-                if (Api.i.isAdmin)
-                  ListTile(
-                    leading: const Icon(Icons.query_stats),
-                    title: Text(tr('reviewer_kpi')),
-                    onTap: () {
-                      Navigator.pop(context);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => const KpiPage()),
-                      );
-                    },
-                  ),
-                const Spacer(),
-                const Divider(),
-                ListTile(
-                  leading: const Icon(Icons.logout),
-                  title: Text(tr('logout')),
-                  onTap: () async {
-                    Navigator.pop(context);
-                    await Api.i.logout();
-                    if (!context.mounted) return;
-                    Navigator.of(context).pushReplacement(
-                      MaterialPageRoute(builder: (_) => const LoginPage()),
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        ),
-        body: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+      builder: (context, _) => AppNavigationFrame(
+        selected: AppDestination.orders,
+        child: Scaffold(
+          appBar: AppBar(
+            toolbarHeight: 64,
+            title: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: AlignmentDirectional.centerStart,
               child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TextField(
-                    controller: _search,
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(Icons.search),
-                      hintText: tr('orders_search'),
-                      isDense: true,
-                    ),
-                    onChanged: (_) {
-                      _debounce?.cancel();
-                      _debounce = Timer(
-                        const Duration(milliseconds: 350),
-                        _load,
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 6),
-                  Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Wrap(
-                      spacing: 6,
-                      children: [
-                        for (final f in const [
-                          ['open', 'f_open'],
-                          ['all', 'f_all_orders'],
-                        ])
-                          ChoiceChip(
-                            label: Text(tr(f[1])),
-                            selected: _status == f[0],
-                            onSelected: (_) {
-                              setState(() => _status = f[0]);
-                              _load();
-                            },
-                          ),
-                      ],
+                  BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
+                  Text(
+                    tr('welcome', {'name': Api.i.name ?? ''}),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ],
               ),
             ),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : _error
-                  ? Center(child: Text(tr('orders_err')))
-                  : _orders.isEmpty
-                  ? Center(child: Text(tr('no_orders')))
-                  : RefreshIndicator(
-                      onRefresh: _load,
-                      child: ListView.builder(
-                        padding: const EdgeInsets.only(top: 6, bottom: 24),
-                        itemCount: _orders.length,
-                        itemBuilder: (c, i) => _OrderCard(
-                          order: _orders[i],
-                          onTap: () => _open(_orders[i]),
-                          onLongPress: () => _unlock(_orders[i]),
-                        ),
+            actions: [
+              const LangButton(),
+              IconButton(
+                tooltip: tr('refresh'),
+                onPressed: _load,
+                icon: const AppIcon(AppIcons.refresh),
+              ),
+              IconButton(
+                tooltip: tr('logout'),
+                onPressed: () async {
+                  await Api.i.logout();
+                  if (!context.mounted) return;
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(builder: (_) => const LoginPage()),
+                  );
+                },
+                icon: const AppIcon(AppIcons.logout),
+              ),
+            ],
+          ),
+          drawer: Drawer(
+            child: SafeArea(
+              child: Column(
+                children: [
+                  DrawerHeader(
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          BrandMark(text: tr('brand_a'), accent: tr('brand_b')),
+                          const SizedBox(height: 8),
+                          Text(tr('welcome', {'name': Api.i.name ?? ''})),
+                        ],
                       ),
                     ),
+                  ),
+                  SwitchListTile(
+                    secondary: AppIconTile(
+                      icon: AppAppearance.i.darkMode
+                          ? AppIcons.sunDim
+                          : AppIcons.moonStars,
+                    ),
+                    title: Text(tr('dark_mode')),
+                    subtitle: Text(tr('dark_mode_hint')),
+                    value: AppAppearance.i.darkMode,
+                    onChanged: AppAppearance.i.toggleDarkMode,
+                  ),
+                  ListTile(
+                    leading: const AppIconTile(icon: AppIcons.translate),
+                    title: Text(tr('language')),
+                    trailing: Text(tr('lang_toggle')),
+                    onTap: () {
+                      Navigator.pop(context);
+                      Lang.i.toggle();
+                    },
+                  ),
+                  if (Api.i.isAdmin) const Divider(),
+                  if (Api.i.isAdmin)
+                    ListTile(
+                      leading: const AppIconTile(icon: AppIcons.database),
+                      title: Text(tr('data')),
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.of(context).pushReplacementNamed('/data');
+                      },
+                    ),
+                  if (Api.i.isAdmin)
+                    ListTile(
+                      leading: const AppIconTile(icon: AppIcons.userGear),
+                      title: Text(tr('users')),
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.of(context).pushReplacementNamed('/users');
+                      },
+                    ),
+                  if (Api.i.isAdmin)
+                    ListTile(
+                      leading: const AppIconTile(icon: AppIcons.chartLineUp),
+                      title: Text(tr('reviewer_kpi')),
+                      onTap: () {
+                        Navigator.pop(context);
+                        Navigator.of(context).pushReplacementNamed('/kpi');
+                      },
+                    ),
+                  const Spacer(),
+                  const Divider(),
+                  ListTile(
+                    leading: const AppIconTile(icon: AppIcons.logout),
+                    title: Text(tr('logout')),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await Api.i.logout();
+                      if (!context.mounted) return;
+                      Navigator.of(context).pushReplacement(
+                        MaterialPageRoute(builder: (_) => const LoginPage()),
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
-          ],
+          ),
+          body: LayoutBuilder(
+            builder: (context, constraints) {
+              final showSplit =
+                  _splitCard != null && constraints.maxWidth >= 1000;
+              if (_splitCard != null && !showSplit) return _splitCard!;
+              if (!showSplit) return _ordersList();
+              return Row(
+                textDirection: Directionality.of(context),
+                children: [
+                  Expanded(flex: 5, child: _ordersList()),
+                  VerticalDivider(
+                    width: 1,
+                    color: primaryBlue.withValues(alpha: 0.12),
+                  ),
+                  Expanded(
+                    flex: 6,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(18),
+                      child: _splitCard!,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
   }
+
+  Widget _ordersList() => Column(
+    children: [
+      GlassCard(
+        margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final filter in const [
+                        ['open', 'f_open'],
+                        ['all', 'f_all_orders'],
+                      ])
+                        ChoiceChip(
+                          label: Text(tr(filter[1])),
+                          selected: _status == filter[0],
+                          onSelected: (_) {
+                            setState(() => _status = filter[0]);
+                            _load();
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: tr('orders_search'),
+                  onPressed: () {
+                    final hide = _searchExpanded;
+                    setState(() => _searchExpanded = !hide);
+                    if (hide && _search.text.isNotEmpty) {
+                      _search.clear();
+                      _load();
+                    }
+                  },
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    backgroundColor: primaryBlue.withValues(alpha: 0.1),
+                    foregroundColor: primaryBlue,
+                    shape: const CircleBorder(),
+                  ),
+                  icon: const AppIcon(AppIcons.search),
+                ),
+              ],
+            ),
+            if (_searchExpanded) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _search,
+                decoration: InputDecoration(
+                  prefixIcon: const AppIcon(AppIcons.search),
+                  hintText: tr('orders_search'),
+                  isDense: true,
+                ),
+                onChanged: (_) {
+                  _debounce?.cancel();
+                  _debounce = Timer(const Duration(milliseconds: 350), _load);
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+      Expanded(
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : _error
+            ? Center(child: Text(tr('orders_err')))
+            : _orders.isEmpty
+            ? Center(child: Text(tr('no_orders')))
+            : RefreshIndicator(
+                onRefresh: _load,
+                child: ListView.builder(
+                  padding: const EdgeInsets.only(top: 6, bottom: 24),
+                  itemCount:
+                      _orders.length +
+                      (_hasMore || _loadingMore || _loadMoreError ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (index < _orders.length) {
+                      return _OrderCard(
+                        order: _orders[index],
+                        onTap: () => _open(_orders[index]),
+                        onLongPress: () => _unlock(_orders[index]),
+                      );
+                    }
+                    if (_loadingMore) {
+                      return const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    return Center(
+                      child: TextButton(
+                        onPressed: _loadMore,
+                        child: Text(tr(_loadMoreError ? 'retry' : 'load_more')),
+                      ),
+                    );
+                  },
+                ),
+              ),
+      ),
+    ],
+  );
 }
 
 class _OrderCard extends StatelessWidget {
@@ -546,7 +726,7 @@ class _OrderCard extends StatelessWidget {
         : okGreen;
     return Opacity(
       opacity: locked ? 0.6 : 1,
-      child: Card(
+      child: GlassCard(
         margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
@@ -582,8 +762,8 @@ class _OrderCard extends StatelessWidget {
                 const SizedBox(height: 2),
                 Row(
                   children: [
-                    Icon(
-                      Icons.storefront,
+                    AppIcon(
+                      AppIcons.storefront,
                       size: 16,
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'api.dart';
+import 'design_components.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -376,85 +377,88 @@ class _UsersPageState extends State<UsersPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: Lang.i,
-      builder: (context, _) => Scaffold(
-        appBar: AppBar(
-          title: Text(tr('users_title')),
-          actions: [
-            const LangButton(),
-            IconButton(
-              tooltip: tr('refresh'),
-              onPressed: _reload,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        floatingActionButton: FloatingActionButton.extended(
-          onPressed: _addUser,
-          icon: const Icon(Icons.person_add),
-          label: Text(tr('add_user')),
-        ),
-        body: FutureBuilder<List<Map<String, dynamic>>>(
-          future: _f,
-          builder: (c, s) {
-            if (s.connectionState != ConnectionState.done) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (s.hasError) return Center(child: Text(mapError(s.error!)));
-            final us = s.data!;
-            if (us.isEmpty) return Center(child: Text(tr('no_users')));
-            return ListView.builder(
-              padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
-              itemCount: us.length,
-              itemBuilder: (c, i) {
-                final u = us[i];
-                final active = u['active'] == true;
-                return Card(
-                  child: ListTile(
-                    title: Text(
-                      '${u['name']}',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+    return AppNavigationFrame(
+      selected: AppDestination.users,
+      child: ListenableBuilder(
+        listenable: Lang.i,
+        builder: (context, _) => Scaffold(
+          appBar: AppBar(
+            title: Text(tr('users_title')),
+            actions: [
+              const LangButton(),
+              IconButton(
+                tooltip: tr('refresh'),
+                onPressed: _reload,
+                icon: const AppIcon(AppIcons.refresh),
+              ),
+            ],
+          ),
+          floatingActionButton: FloatingActionButton.extended(
+            onPressed: _addUser,
+            icon: const AppIcon(AppIcons.userPlus),
+            label: Text(tr('add_user')),
+          ),
+          body: FutureBuilder<List<Map<String, dynamic>>>(
+            future: _f,
+            builder: (c, s) {
+              if (s.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              if (s.hasError) return Center(child: Text(mapError(s.error!)));
+              final us = s.data!;
+              if (us.isEmpty) return Center(child: Text(tr('no_users')));
+              return ListView.builder(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
+                itemCount: us.length,
+                itemBuilder: (c, i) {
+                  final u = us[i];
+                  final active = u['active'] == true;
+                  return GlassCard(
+                    child: ListTile(
+                      title: Text(
+                        '${u['name']}',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(
+                        '${tr(u['role'] == 'admin' ? 'role_admin' : 'role_checker')}  •  ${tr(active ? 'active' : 'inactive')}',
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Switch(
+                            value: active,
+                            onChanged: (v) => _setActive(u, v),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: tr('users'),
+                            onSelected: (action) {
+                              if (action == 'pin') _resetPin(u);
+                              if (action == 'edit') _editUser(u);
+                              if (action == 'remove') _deleteUser(u);
+                            },
+                            itemBuilder: (_) => [
+                              PopupMenuItem(
+                                value: 'pin',
+                                child: Text(tr('reset_pin')),
+                              ),
+                              PopupMenuItem(
+                                value: 'edit',
+                                child: Text(tr('edit_user')),
+                              ),
+                              PopupMenuItem(
+                                value: 'remove',
+                                child: Text(tr('remove_user')),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
-                    subtitle: Text(
-                      '${tr(u['role'] == 'admin' ? 'role_admin' : 'role_checker')}  •  ${tr(active ? 'active' : 'inactive')}',
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Switch(
-                          value: active,
-                          onChanged: (v) => _setActive(u, v),
-                        ),
-                        PopupMenuButton<String>(
-                          tooltip: tr('users'),
-                          onSelected: (action) {
-                            if (action == 'pin') _resetPin(u);
-                            if (action == 'edit') _editUser(u);
-                            if (action == 'remove') _deleteUser(u);
-                          },
-                          itemBuilder: (_) => [
-                            PopupMenuItem(
-                              value: 'pin',
-                              child: Text(tr('reset_pin')),
-                            ),
-                            PopupMenuItem(
-                              value: 'edit',
-                              child: Text(tr('edit_user')),
-                            ),
-                            PopupMenuItem(
-                              value: 'remove',
-                              child: Text(tr('remove_user')),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            );
-          },
+                  );
+                },
+              );
+            },
+          ),
         ),
       ),
     );

@@ -1,8 +1,9 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'design_components.dart';
 import 'sheet_reader.dart';
 import 'strings.dart';
 import 'theme.dart';
@@ -559,7 +560,7 @@ class _DataPageState extends State<DataPage> {
   static const bool _isWeb = kIsWeb;
 
   // ---------- الواجهة ----------
-  Widget _card(String title, List<Widget> children) => Card(
+  Widget _card(String title, List<Widget> children) => GlassCard(
     margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
     child: Padding(
       padding: const EdgeInsets.all(14),
@@ -659,7 +660,7 @@ class _DataPageState extends State<DataPage> {
           width: double.infinity,
           child: FilledButton.icon(
             onPressed: _busy ? null : () => _pickAndUpload(kind),
-            icon: const Icon(Icons.upload_file),
+            icon: const AppIcon(AppIcons.upload),
             label: Text(label),
           ),
         ),
@@ -676,87 +677,98 @@ class _DataPageState extends State<DataPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: Lang.i,
-      builder: (context, _) => Scaffold(
-        appBar: AppBar(
-          title: Text(tr('data_title')),
-          actions: [
-            const LangButton(),
-            IconButton(
-              tooltip: tr('refresh'),
-              onPressed: _reloadStatus,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        body: Stack(
-          children: [
-            ListView(
-              padding: const EdgeInsets.only(bottom: 24),
-              children: [
-                _statusCard(),
-                _card(tr('upload'), [
-                  _uploadBtn('items', tr('up_items'), tr('up_hint_items')),
-                  _uploadBtn(
-                    'requested',
-                    tr('up_requested'),
-                    tr('up_hint_xlsx'),
-                  ),
-                  _uploadBtn('picked', tr('up_picked'), tr('up_hint_xlsx')),
-                  _uploadBtn('branches', tr('up_branches'), tr('up_hint_csv')),
-                ]),
-                _card(tr('export'), [
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      tr('exp_backup_note'),
-                      style: const TextStyle(fontSize: 12, color: grayText),
+    return AppNavigationFrame(
+      selected: AppDestination.data,
+      child: ListenableBuilder(
+        listenable: Lang.i,
+        builder: (context, _) => Scaffold(
+          appBar: AppBar(
+            title: Text(tr('data_title')),
+            actions: [
+              const LangButton(),
+              IconButton(
+                tooltip: tr('refresh'),
+                onPressed: _reloadStatus,
+                icon: const AppIcon(AppIcons.refresh),
+              ),
+            ],
+          ),
+          body: Stack(
+            children: [
+              ListView(
+                padding: const EdgeInsets.only(bottom: 24),
+                children: [
+                  _statusCard(),
+                  _card(tr('upload'), [
+                    _uploadBtn('items', tr('up_items'), tr('up_hint_items')),
+                    _uploadBtn(
+                      'requested',
+                      tr('up_requested'),
+                      tr('up_hint_xlsx'),
                     ),
-                  ),
-                  DropdownButtonFormField<int?>(
-                    initialValue: _days,
-                    decoration: InputDecoration(
-                      labelText: tr('exp_period'),
-                      isDense: true,
+                    _uploadBtn('picked', tr('up_picked'), tr('up_hint_xlsx')),
+                    _uploadBtn(
+                      'branches',
+                      tr('up_branches'),
+                      tr('up_hint_csv'),
                     ),
-                    items: [
-                      DropdownMenuItem(value: 7, child: Text(tr('exp_7'))),
-                      DropdownMenuItem(value: 30, child: Text(tr('exp_30'))),
-                      DropdownMenuItem(value: null, child: Text(tr('exp_all'))),
-                    ],
-                    onChanged: (v) => setState(() => _days = v),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: _busy
-                          ? null
-                          : () => _export('app_export_lines'),
-                      icon: const Icon(Icons.download),
-                      label: Text(tr('exp_lines')),
+                  ]),
+                  _card(tr('export'), [
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        tr('exp_backup_note'),
+                        style: const TextStyle(fontSize: 12, color: grayText),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: _busy ? null : () => _export('app_export_log'),
-                      icon: const Icon(Icons.history),
-                      label: Text(tr('exp_log')),
+                    DropdownButtonFormField<int?>(
+                      initialValue: _days,
+                      decoration: InputDecoration(
+                        labelText: tr('exp_period'),
+                        isDense: true,
+                      ),
+                      items: [
+                        DropdownMenuItem(value: 7, child: Text(tr('exp_7'))),
+                        DropdownMenuItem(value: 30, child: Text(tr('exp_30'))),
+                        DropdownMenuItem(
+                          value: null,
+                          child: Text(tr('exp_all')),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => _days = v),
                     ),
-                  ),
-                ]),
-              ],
-            ),
-            if (_busy)
-              Positioned.fill(
-                child: ColoredBox(
-                  color: Colors.black26,
-                  child: Center(
-                    child: Card(
-                      child: Padding(
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => _export('app_export_lines'),
+                        icon: const AppIcon(AppIcons.download),
+                        label: Text(tr('exp_lines')),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => _export('app_export_log'),
+                        icon: const AppIcon(AppIcons.history),
+                        label: Text(tr('exp_log')),
+                      ),
+                    ),
+                  ]),
+                ],
+              ),
+              if (_busy)
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: Colors.black26,
+                    child: Center(
+                      child: GlassCard(
+                        margin: EdgeInsets.zero,
                         padding: const EdgeInsets.all(20),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -770,8 +782,8 @@ class _DataPageState extends State<DataPage> {
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );

@@ -263,8 +263,9 @@ String _num(String v) {
   final t = v.trim();
   if (t.contains('E') || t.contains('e')) {
     final d = double.tryParse(t);
-    if (d != null)
+    if (d != null) {
       return d == d.truncateToDouble() ? d.toInt().toString() : d.toString();
+    }
   }
   if (RegExp(r'^-?\d+\.0+$').hasMatch(t)) {
     return t.replaceFirst(RegExp(r'\.0+$'), '');

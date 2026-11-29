@@ -40,7 +40,7 @@ Future<Uri?> saveXlsx({
   required Iterable<List<Object?>> rows,
 }) {
   final csvName = fileName.toLowerCase().endsWith('.xlsx')
-      ? fileName.substring(0, fileName.length - 5) + '.csv'
+      ? '${fileName.substring(0, fileName.length - 5)}.csv'
       : (fileName.toLowerCase().endsWith('.csv') ? fileName : '$fileName.csv');
   return FilePicker.saveFile(
     fileName: csvName,

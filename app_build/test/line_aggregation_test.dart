@@ -2,6 +2,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:order_checker/api.dart';
 
 void main() {
+  test('parses privacy-safe shortage confirmation without exposing quantities', () {
+    final result = ConfirmResult.fromJson({
+      'status': 'shortage',
+      'expected': 100,
+      'counted_total': 80,
+      'gap': 20,
+      'available': 100,
+    });
+
+    expect(result.status, 'shortage');
+    expect(result.clearedNf, isNull);
+  });
+
   test('combines quantities and status for duplicate item rows', () {
     final grouped = Line.groupByItem([
       Line(

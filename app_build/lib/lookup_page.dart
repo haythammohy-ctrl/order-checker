@@ -1,6 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'design_components.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -53,7 +54,7 @@ class _LookupPageState extends State<LookupPage> {
                     final fresh = await widget.onRefresh!();
                     if (mounted) setState(() => _lines = fresh);
                   },
-                  icon: const Icon(Icons.refresh),
+                  icon: const AppIcon(AppIcons.refresh),
                 ),
             ],
           ),
@@ -66,7 +67,7 @@ class _LookupPageState extends State<LookupPage> {
                     TextField(
                       autofocus: false,
                       decoration: InputDecoration(
-                        prefixIcon: const Icon(Icons.search),
+                        prefixIcon: const AppIcon(AppIcons.search),
                         hintText: tr('lookup_search'),
                         isDense: true,
                       ),
@@ -101,8 +102,10 @@ class _LookupPageState extends State<LookupPage> {
                     final l = shown[i];
                     final hasCount = l.counted > 0;
                     final st = hasCount ? 'st_counted' : 'st_pending';
-                    final color = hasCount ? grayText : grayText; // لون محايد واحد
-                    return Card(
+                    final color = hasCount
+                        ? grayText
+                        : grayText; // لون محايد واحد
+                    return GlassCard(
                       margin: const EdgeInsets.symmetric(
                         horizontal: 12,
                         vertical: 4,

@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'network_error_classifier.dart';
+import 'offline_queue.dart';
+
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -17,6 +20,7 @@ class OrderSummary {
   final int missing;
   final String? lockedByName;
   final bool lockedByMe;
+  final String createdAt;
   final String? approvedAt;
   final String? approvedByName;
 
@@ -31,6 +35,7 @@ class OrderSummary {
     this.missing = 0,
     required this.lockedByName,
     required this.lockedByMe,
+    required this.createdAt,
     required this.approvedAt,
     required this.approvedByName,
   });
@@ -46,6 +51,7 @@ class OrderSummary {
     missing: ((j['missing_lines'] as num?) ?? 0).toInt(),
     lockedByName: j['locked_by_name'] as String?,
     lockedByMe: j['locked_by_me'] == true,
+    createdAt: j['created_at'] as String,
     approvedAt: j['approved_at'] as String?,
     approvedByName: j['approved_by_name'] as String?,
   );
@@ -56,6 +62,24 @@ class OrderSummary {
 
   /// مقفول بواسطة مراجع آخر
   bool get lockedByOther => lockedByName != null && !lockedByMe;
+}
+
+class OrderCursor {
+  const OrderCursor({required this.createdAt, required this.workId});
+
+  final String createdAt;
+  final String workId;
+
+  factory OrderCursor.after(OrderSummary order) =>
+      OrderCursor(createdAt: order.createdAt, workId: order.workId);
+}
+
+class OrderPage {
+  const OrderPage({required this.orders, required this.nextCursor});
+
+  final List<OrderSummary> orders;
+  final OrderCursor? nextCursor;
+  bool get hasMore => nextCursor != null;
 }
 
 /// سطر (صنف) في الأوردر. الكمية المتوقعة مش بتتبعت للتطبيق: العدّ أعمى.
@@ -159,29 +183,14 @@ class Line {
 
 /// نتيجة تأكيد كمية من السيرفر.
 class ConfirmResult {
-  final String
-  status; // ok | over | shortage | locked | no_pallet | no_line | invalid
-  final num? available;
-  final num? expected;
-  final num? countedTotal;
-  final num? gap;
+  final String status;
+  // ok | over | recount_required | shortage | locked | no_pallet | no_line | invalid
   final num? clearedNf;
 
-  ConfirmResult(
-    this.status, {
-    this.available,
-    this.expected,
-    this.countedTotal,
-    this.gap,
-    this.clearedNf,
-  });
+  ConfirmResult(this.status, {this.clearedNf});
 
   factory ConfirmResult.fromJson(Map<String, dynamic> j) => ConfirmResult(
     (j['status'] ?? 'invalid') as String,
-    available: j['available'] as num?,
-    expected: j['expected'] as num?,
-    countedTotal: j['counted_total'] as num?,
-    gap: j['gap'] as num?,
     clearedNf: j['cleared_nf'] as num?,
   );
 }
@@ -190,6 +199,8 @@ class Api {
   Api._();
   static final Api i = Api._();
 
+  final OfflineQueue _offlineQueue = OfflineQueue();
+
   SupabaseClient get _db => Supabase.instance.client;
   String? token;
   String? name;
@@ -197,6 +208,8 @@ class Api {
   bool get isAdmin => role == 'admin';
 
   Future<SharedPreferences> get _p => SharedPreferences.getInstance();
+
+  Future<void> initializeOfflineQueue() => _offlineQueue.initialize();
 
   Future<String> _deviceId() async {
     final prefs = await _p;
@@ -254,22 +267,32 @@ class Api {
   }
 
   // ---- الطلبات ----
-  Future<List<OrderSummary>> orders({
+  Future<OrderPage> orders({
     String status = 'open',
     String search = '',
+    OrderCursor? cursor,
+    int limit = 100,
   }) async {
-    final r = await _db.rpc(
+    final response = await _db.rpc(
       'app_list_orders',
       params: {
         'p_token': token,
         'p_status': status,
         'p_search': search,
-        'p_limit': 200,
+        'p_limit': limit + 1,
+        'p_cursor_created_at': cursor?.createdAt,
+        'p_cursor_work_id': cursor?.workId,
       },
     ) as List;
-    return r
+    final allRows = response
         .map((e) => OrderSummary.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
+    final hasMore = allRows.length > limit;
+    final rows = allRows.take(limit).toList();
+    return OrderPage(
+      orders: rows,
+      nextCursor: hasMore ? OrderCursor.after(rows.last) : null,
+    );
   }
 
   /// بيقفل الطلب لصالح المراجع ويرجّع/ينشئ البالتة المفتوحة.
@@ -349,6 +372,7 @@ class Api {
     String? txId,
     bool recount = false,
   }) async {
+    final operationTxId = txId ?? _newOperationTxId();
     final params = {
       'p_token': token,
       'p_work_id': work,
@@ -357,7 +381,7 @@ class Api {
       'p_nf': nf,
       'p_damage': damage,
       'p_client_ts': DateTime.now().toUtc().toIso8601String(),
-      'p_tx_id': txId,
+      'p_tx_id': operationTxId,
       'p_recount': recount,
     };
 
@@ -365,45 +389,105 @@ class Api {
       final r = await _db.rpc('app_confirm_item_count', params: params);
       return ConfirmResult.fromJson(Map<String, dynamic>.from(r as Map));
     } catch (e) {
-      if (e is PostgrestException && (e.code == null || e.code == '504' || e.code == '08006')) {
-        await _addToOfflineQueue(params);
+      if (isRetryableNetworkError(e)) {
+        await _offlineQueue.enqueue(params);
         return ConfirmResult('offline_queued');
       }
       rethrow;
     }
   }
 
-  Future<void> _addToOfflineQueue(Map<String, dynamic> params) async {
-    final prefs = await _p;
-    final queue = prefs.getStringList('offline_queue') ?? [];
-    queue.add(jsonEncode(params));
-    await prefs.setStringList('offline_queue', queue);
+  String _newOperationTxId() {
+    final random = Random.secure();
+    final suffix = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return 'offline_${DateTime.now().microsecondsSinceEpoch}_$suffix';
+  }
+
+  bool isRetryableNetworkError(Object error) {
+    if (isNetworkFailure(error)) return true;
+    if (error is! PostgrestException) return false;
+    return error.code == null ||
+        const {
+          '408',
+          '429',
+          '502',
+          '503',
+          '504',
+          '08000',
+          '08001',
+          '08003',
+          '08004',
+          '08006',
+          '08007',
+          '08P01',
+          '57014',
+        }.contains(error.code);
   }
 
   Future<int> syncOfflineQueue() async {
-    final prefs = await _p;
-    final queue = prefs.getStringList('offline_queue') ?? [];
-    if (queue.isEmpty) return 0;
-
-    int synced = 0;
-    final remaining = <String>[];
-
-    for (final item in queue) {
+    return _offlineQueue.sync((params) async {
+      Object? result;
       try {
-        await _db.rpc('app_confirm_item_count', params: jsonDecode(item));
-        synced++;
-      } catch (e) {
-        remaining.add(item);
+        result = await _db.rpc('app_confirm_item_count', params: params);
+      } catch (error) {
+        final reason = _permanentRpcFailureReason(error);
+        if (reason != null) {
+          throw OfflineQueuePermanentFailure(reason);
+        }
+        rethrow;
       }
-    }
-
-    await prefs.setStringList('offline_queue', remaining);
-    return synced;
+      if (result is! Map) {
+        throw const OfflineQueuePermanentFailure('invalid_response');
+      }
+      if (result['status'] != 'ok') {
+        final reason = result['status']?.toString().trim();
+        throw OfflineQueuePermanentFailure(
+          reason == null || reason.isEmpty ? 'invalid_response' : reason,
+        );
+      }
+      return result;
+    });
   }
 
-  Future<int> getOfflineQueueCount() async {
-    final prefs = await _p;
-    return (prefs.getStringList('offline_queue') ?? []).length;
+  Future<int> getOfflineQueueCount() => _offlineQueue.count();
+
+  Future<List<OfflineQueueFailure>> getOfflineQueueFailures() =>
+      _offlineQueue.failures();
+
+  String? _permanentRpcFailureReason(Object error) {
+    if (error is! PostgrestException || isRetryableNetworkError(error)) {
+      return null;
+    }
+
+    final message = [
+      error.message,
+      error.details?.toString() ?? '',
+      error.hint?.toString() ?? '',
+    ].join(' ').toLowerCase();
+    const permanentMarkers = [
+      'locked',
+      'invalid session',
+      'invalid token',
+      'no_line',
+      'no_order',
+      'no_pallet',
+      'permission denied',
+    ];
+    for (final marker in permanentMarkers) {
+      if (message.contains(marker)) return marker.replaceAll(' ', '_');
+    }
+    if (const {'28000', 'PGRST301', 'PGRST302'}.contains(error.code)) {
+      return 'invalid_session';
+    }
+    if (error.code == '42501') return 'permission_denied';
+    if (error.code != null &&
+        (error.code!.startsWith('22') || error.code!.startsWith('23'))) {
+      return 'invalid_operation (${error.code})';
+    }
+    return null;
   }
 
   Future<Map<String, dynamic>> undoLastCount(
